@@ -1,96 +1,77 @@
-# Salesforce Claude Toolkit
+# Salesforce Case Triage with Claude
 
-Connect Salesforce to **Claude** (Anthropic) with clean, tested Apex. No API keys in code: authentication goes through a **Named Credential**.
+Automatically triage new Salesforce Cases with **Claude** (Anthropic). When a Case arrives by email or web, Claude reads it and fills in:
 
-Included:
+**📖 Step-by-step guide:** [Automatic Case Triage in Salesforce with Claude](https://secretagent24.com/salesforce-case-triage-claude)
 
-- **`ClaudeService`**: a small wrapper around the Anthropic Messages API. Call `ClaudeService.ask(systemPrompt, userPrompt)` from any Apex.
-- **`CaseSummaryAction`**: an invocable action, *Summarize Case with Claude*, usable in **Flow Builder** and as an **Agentforce custom action**. It reads a Case with its recent comments and returns a short summary for the agent.
-- **Unit tests** with mocked callouts, so the tests never call the real API.
+| Field | What Claude does |
+|---|---|
+| **Type** | Picks a value from *your* Case Type picklist, only if Type is empty |
+| **Priority** | Picks a value from *your* Case Priority picklist |
+| **AI Sentiment** | Positive, Neutral or Negative |
+| **AI Summary** | One sentence describing the customer problem |
+
+Values that are not in your picklists are ignored, so Claude can never write invalid data. A Type set by a person is never overwritten.
 
 ## How it works
 
 ```
-Flow / Agentforce / Apex
-        │
-        ▼
-CaseSummaryAction ──► ClaudeService ──► Named Credential "Anthropic" ──► api.anthropic.com/v1/messages
-        ▲                                   (API key stored in an
-        └──────── summary text ◄───────────  External Credential)
+New Case (Email / Web)
+      │  after insert
+      ▼
+CaseTriageTrigger ──► CaseTriageQueueable (async, 50 Cases per job)
+                            │
+                            ▼
+                      CaseTriageService ──► ClaudeService ──► Named Credential "Anthropic" ──► Claude API
+                            │                                       (returns JSON)
+                            ▼
+              Case.Type, Priority, AI_Sentiment__c, AI_Summary__c
 ```
+
+The trigger stays thin, callouts run in a Queueable (triggers cannot make callouts), and large volumes are processed in chunks.
 
 ## Setup
 
-### 1. Deploy the code
+### 1. Deploy and assign the permission set
 
 ```bash
 sf org login web --alias my-org
 sf project deploy start --target-org my-org
+sf org assign permset --name AI_Case_Triage --target-org my-org
 ```
 
-### 2. Store the API key in an External Credential
+Assign **AI Case Triage** to every user who creates Cases, **including the Email-to-Case and Web-to-Case automated user**, because the triage runs as the user who created the Case. Add **AI Sentiment** and **AI Summary** to the Case page layout.
 
-Setup → **Named Credentials** → **External Credentials** → **New**
+### 2. Connect Claude with a Named Credential
 
-| Field | Value |
-|---|---|
-| Label / Name | `Anthropic` |
-| Authentication Protocol | **Custom** |
+Same setup as in the **salesforce-claude-toolkit** repository:
 
-Then, in the External Credential:
+1. **External Credential** `Anthropic`, protocol **Custom**, principal `ApiKeyPrincipal` with parameter `ApiKey` = your Anthropic API key, custom header `x-api-key` = `{!$Credential.Anthropic.ApiKey}`.
+2. **Named Credential** `Anthropic`, URL `https://api.anthropic.com`, Generate Authorization Header unchecked, Allow Formulas in HTTP Header checked.
+3. In the **AI Case Triage** permission set → **External Credential Principal Access** → add `Anthropic - ApiKeyPrincipal`.
 
-1. **Principals** → **New**: name `ApiKeyPrincipal`, type *Named Principal*. Add an **Authentication Parameter** named `ApiKey` with your Anthropic API key as the value.
-2. **Custom Headers** → **New**: name `x-api-key`, value `{!$Credential.Anthropic.ApiKey}`.
+### 3. Try it
 
-### 3. Create the Named Credential
+Create a Case with **Origin = Email** and a realistic subject and description. After a few seconds, refresh the page: Type, Priority, AI Sentiment and AI Summary are filled in.
 
-Setup → **Named Credentials** → **New**
+## Customize
 
-| Field | Value |
-|---|---|
-| Label / Name | `Anthropic` |
-| URL | `https://api.anthropic.com` |
-| External Credential | `Anthropic` |
-| Generate Authorization Header | unchecked |
-| Allow Formulas in HTTP Header | checked |
-
-### 4. Give users access
-
-Create or edit a **Permission Set** → **External Credential Principal Access** → add `Anthropic - ApiKeyPrincipal`. Assign the permission set to the users (and the Agentforce agent user) who run the action.
-
-## Usage
-
-### From Apex
-
-```apex
-String answer = ClaudeService.ask(
-    'You are a concise Salesforce assistant.',
-    'Explain the difference between a Flow and a trigger in two sentences.'
-);
-System.debug(answer);
-```
-
-### From Flow
-
-1. Add an **Action** element → search for **Summarize Case with Claude**.
-2. Pass the Case Id (for example `{!recordId}` on a screen flow launched from the Case page).
-3. Use the **Summary** output in a screen, a field update or an email.
-
-### As an Agentforce action
-
-In **Agentforce Builder** → **Agent Actions** → **New Agent Action** → reference type **Apex** → choose *Summarize Case with Claude*. Add it to a topic and describe when the agent should use it.
+- **Which Cases:** `CaseTriageService.TRIAGE_ORIGINS` (default Email and Web).
+- **What Claude decides:** edit `buildSystemPrompt` in `CaseTriageService`, for example add a product field or a routing queue.
+- **Model:** `ClaudeService.DEFAULT_MODEL`. Check [docs.claude.com](https://docs.claude.com) for current model names.
 
 ## Run the tests
 
 ```bash
-sf apex run test --class-names ClaudeServiceTest CaseSummaryActionTest --result-format human --target-org my-org
+sf apex run test --class-names CaseTriageTest --result-format human --target-org my-org
 ```
+
+The tests read your org's real picklist values, so they pass in any org.
 
 ## Notes
 
-- **Model name:** `ClaudeService.DEFAULT_MODEL`. Check [docs.claude.com](https://docs.claude.com) for current model names and change it if needed.
-- **Limits:** each summary is one callout. Salesforce allows 100 callouts per transaction, so for bulk jobs call the action from a Queueable or Batch Apex.
-- **Data:** the Case subject, description and comments are sent to the Anthropic API. Make sure this fits your company's data policies.
+- One callout per Case. Each background job handles 50 Cases and queues the next job for the rest.
+- The Case subject and description are sent to the Anthropic API. Make sure this fits your company's data policies.
 
 ## License
 
@@ -100,4 +81,8 @@ MIT. See [LICENSE](LICENSE).
 
 Built by **[Secret Agent 24](https://secretagent24.com)**: Salesforce consulting, Agentforce and AI integrations.
 
-*Salesforce, Agentforce and Apex are trademarks of Salesforce, Inc. Claude is a trademark of Anthropic. This project is independent and not affiliated with either company.*
+- 📖 Guide: [Automatic Case Triage in Salesforce with Claude](https://secretagent24.com/salesforce-case-triage-claude)
+- 🛠️ Need this built for your org? [Salesforce Claude & OpenAI integration](https://secretagent24.com/salesforce-ai-integration)
+- 📚 More: [all Salesforce guides](https://secretagent24.com/guides)
+
+*Salesforce is a trademark of Salesforce, Inc. Claude is a trademark of Anthropic. This project is independent and not affiliated with either company.*
